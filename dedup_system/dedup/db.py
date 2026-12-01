@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_msg_keys_lookup
 CREATE INDEX IF NOT EXISTS idx_msg_keys_evict
     ON msg_keys (entry_id, seq);
 
--- 每个 入口×规则版本 的回填进度
+-- 每个 入口×规则版本 的回填进度（旧的全局回填游标，保留兼容）
 CREATE TABLE IF NOT EXISTS backfill (
     entry_id    TEXT NOT NULL,
     version     TEXT NOT NULL,
@@ -57,6 +57,23 @@ CREATE TABLE IF NOT EXISTS backfill (
     done        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (entry_id, version)
 );
+
+-- 按批准备的判重索引游标：每个 计划×入口×目标版本 一条。
+-- 批次开始（plan_entries 置 SWITCHING）时由协调器创建，入口任务循环
+-- 每次只推进一个分块；进程/发布器重启后凭 last_seq 从断点续做。
+CREATE TABLE IF NOT EXISTS index_prep (
+    plan_id     TEXT NOT NULL,
+    entry_id    TEXT NOT NULL,
+    version     TEXT NOT NULL,
+    batch_idx   INTEGER NOT NULL,
+    last_seq    INTEGER NOT NULL DEFAULT 0,
+    done        INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (plan_id, entry_id, version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_index_prep_entry
+    ON index_prep (entry_id, version);
 
 -- 发布计划（同一时间只允许一个非终态计划）
 CREATE TABLE IF NOT EXISTS plans (

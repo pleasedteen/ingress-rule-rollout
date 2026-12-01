@@ -25,8 +25,10 @@ class EntryService:
         self.db_path = db_path
         self.entry_id = entry_id
         self.window_n = window_n
-        self.backfill_chunk = backfill_chunk
-        # 测试/演练用：每个回填分块后的额外延迟，默认 0
+        # 测试/演练用：每个准备分块的条数（可用环境变量覆盖）
+        self.backfill_chunk = int(
+            os.environ.get("DEDUP_BACKFILL_CHUNK", str(backfill_chunk)))
+        # 测试/演练用：每个准备分块后的额外延迟，默认 0
         self.backfill_delay = float(os.environ.get("DEDUP_BACKFILL_DELAY", "0"))
         self._local = threading.local()
         self._stop = threading.Event()
@@ -100,10 +102,12 @@ class EntryService:
     # ------------------------------------------------------------ 任务循环
 
     def _loop(self) -> None:
-        """持续执行与本入口相关的任务：回填 + 实际切换/恢复。
+        """持续执行与本入口相关的任务：按批准备索引 + 实际切换/恢复。
 
-        准备切换期间入口始终按当前实际生效规则接入，本循环不做任何
-        全窗口扫描（回填每次只取一个分块）。
+        只有本入口所在批次进入 SWITCHING 后才开始为目标版本分块建键
+        （批次开始前不建该索引，严格按批次顺序推进）；准备期间接入始终
+        按当前实际生效规则，本循环不做任何全窗口扫描（每次只取一个分块，
+        游标持久化，重启从断点续跑）。
         """
         conn = self._conn()
         while not self._stop.is_set():
@@ -112,34 +116,39 @@ class EntryService:
                 if plan is not None:
                     target = plan["target_rule"]
                     row = conn.execute(
-                        "SELECT state, base_version FROM plan_entries"
+                        "SELECT state, base_version, batch_idx"
+                        " FROM plan_entries"
                         " WHERE plan_id=? AND entry_id=?",
                         (plan["plan_id"], self.entry_id),
                     ).fetchone()
                     if row is not None:
-                        pstate, base_version = row
-                        # 1) 目标规则历史键分块回填（切换前必须完成）
-                        store.backfill_once(conn, self.entry_id, target,
-                                            self.backfill_chunk)
-                        if self.backfill_delay:
-                            if self._stop.wait(self.backfill_delay):
-                                break
-                        # 2) 切换任务：回填就绪后实际生效新规则（单行更新）
-                        if pstate == co.SWITCHING and store.backfill_ready(
-                            conn, self.entry_id, target
-                        ):
-                            conn.execute(
-                                "UPDATE entries SET effective_version=?"
-                                " WHERE entry_id=?",
-                                (target, self.entry_id),
-                            )
-                        # 3) 恢复任务：实际回到发布前版本（单行更新）
+                        pstate, base_version, batch_idx = row
+                        # 1) 批次已开始：为目标规则历史消息分块准备判重索引。
+                        #    游标按 (计划,入口,版本) 持久化，重启后续做。
+                        if pstate == co.SWITCHING:
+                            store.prepare_chunk(
+                                conn, plan["plan_id"], self.entry_id, target,
+                                self.backfill_chunk, batch_idx or 0)
+                            if self.backfill_delay:
+                                if self._stop.wait(self.backfill_delay):
+                                    break
+                            # 2) 准备就绪后实际生效新规则（单行更新，不扫窗）
+                            if store.prepare_ready(
+                                conn, plan["plan_id"], self.entry_id, target
+                            ):
+                                conn.execute(
+                                    "UPDATE entries SET effective_version=?"
+                                    " WHERE entry_id=?",
+                                    (target, self.entry_id),
+                                )
+                        # 3) 回退任务：实际回到该入口发布前快照的规则（单行更新）
                         elif pstate == co.RESTORING:
                             conn.execute(
                                 "UPDATE entries SET effective_version=?"
                                 " WHERE entry_id=?",
                                 (base_version, self.entry_id),
                             )
+                        # PENDING / SWITCHED / RESTORED：不主动建索引
                 store.heartbeat(conn, self.entry_id)
             except sqlite3.Error:
                 pass  # 锁竞争等下一轮重试

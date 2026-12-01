@@ -197,11 +197,12 @@ def tick(conn: sqlite3.Connection) -> dict[str, Any] | None:
         changed = False
 
         if state in (RUNNING, PAUSED):
-            # 1) 收尾进行中的切换：回填完成且入口已实际生效即确认
+            # 1) 收尾进行中的切换：批次准备完成且入口已实际生效即确认
             for e in entries:
                 if e["state"] != SWITCHING:
                     continue
-                if not store.backfill_ready(conn, e["entry_id"], target):
+                if not store.prepare_ready(conn, plan_id, e["entry_id"],
+                                            target):
                     continue
                 actual = store.effective_version(conn, e["entry_id"])
                 if actual == target:
@@ -223,11 +224,14 @@ def tick(conn: sqlite3.Connection) -> dict[str, Any] | None:
                     if any(e["state"] != PENDING for e in group):
                         break
                     # 上一批全部 SWITCHED 才会走到这里（前面的批均已完成）。
-                    # 先把本批标记为 SWITCHING：入口进程随后分块回填，
-                    # 回填完成后实际更新生效版本（准备期间继续按旧规则接入）
+                    # 批次开始：先建本批的按批准备游标，入口进程随后分块
+                    # 构建目标版本索引；准备期间入口继续按旧规则接入，
+                    # 回填完成后才实际更新生效版本（重启可续跑）。
                     for e in group:
                         _set_entry_state(conn, plan_id, e["entry_id"],
                                          SWITCHING)
+                        store.start_batch_prep(conn, plan_id, e["entry_id"],
+                                               target, bi)
                         changed = True
                     break  # 本批开始后即停，下轮再推进确认与后续批次
 
@@ -244,7 +248,8 @@ def tick(conn: sqlite3.Connection) -> dict[str, Any] | None:
             switching = [e for e in entries if e["state"] == SWITCHING]
             if switching:
                 for e in switching:
-                    if not store.backfill_ready(conn, e["entry_id"], target):
+                    if not store.prepare_ready(conn, plan_id, e["entry_id"],
+                                                target):
                         continue
                     actual = store.effective_version(conn, e["entry_id"])
                     if actual == target:
@@ -313,9 +318,11 @@ def plan_progress(conn: sqlite3.Connection) -> dict[str, Any] | None:
          "base_version": r[3], "state": r[4]}
         for r in rows
     ]
-    # 附入口当前实际生效版本
+    # 附入口当前实际生效版本与按批准备游标
     actual = {r[0]: r[1] for r in conn.execute(
         "SELECT entry_id, effective_version FROM entries").fetchall()}
+    prep = store.prep_progress(conn, src["plan_id"])
     for e in src["entries"]:
         e["actual_version"] = actual.get(e["entry_id"])
+        e["prep"] = prep.get(e["entry_id"])
     return src

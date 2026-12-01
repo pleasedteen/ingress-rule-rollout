@@ -385,7 +385,17 @@ def main() -> int:
     plan_id_r = co.active_plan(conn)["plan_id"]
     sampler_r = StateSampler(db, plan_id_r).start()
     ok = wait_for("第一批启用 v3", lambda: effective(conn, "e1") == "v3")
-    check("第一批完成后暂停", ok and (cli(work, db, "pause")[0] == 0))
+    check("第一批实际启用 v3", ok)
+    # 暂停走独立 CLI 进程（启动需数百毫秒），若发布器仍在 tick，可能在
+    # 暂停落库前就把第二批置为 SWITCHING，使“暂停时批次边界”的断言
+    # 出现调度竞争。这里先停掉无状态发布器作为同步屏障：第一批的实际
+    # 切换由入口自身完成，暂停 CLI 的 tick 会在 PAUSED 下核对确认 e1，
+    # 且 PAUSED 状态下任何 tick 都不会启动新批次。
+    publisher.stop()
+    check("发布器已停止（暂停前的同步屏障）", not publisher.alive())
+    rc, out = cli(work, db, "pause")
+    check("第一批完成后暂停",
+          rc == 0 and co.active_plan(conn)["state"] == co.PAUSED, out)
     ok = wait_for("计划进入 PAUSED",
                   lambda: co.active_plan(conn)["state"] == co.PAUSED)
     check("计划已暂停", ok)
@@ -395,7 +405,10 @@ def main() -> int:
           all(snap[e] == co.PENDING for e in ("e2", "e3", "e4")), str(snap))
     rc, out = cli(work, db, "resume")
     check("恢复发布", rc == 0, out)
-    ok = wait_for("恢复后计划完成", lambda: plan_state(conn) == co.DONE)
+    # 恢复后重启无状态发布器，按原批次顺序把剩余批次推进到 DONE
+    publisher = start_publisher(work, db)
+    ok = wait_for("恢复后计划完成", lambda: plan_state(conn) == co.DONE,
+                  timeout=20)
     check("恢复后按原顺序推进至 DONE", ok, f"state={plan_state(conn)}")
     sampler_r.stop()
     gate_r = all(
