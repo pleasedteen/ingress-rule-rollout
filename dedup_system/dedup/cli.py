@@ -52,10 +52,19 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--batches", required=True,
                         help="批次 JSON 文件路径，如 [[\"e1\"],[\"e2\"]]")
 
-    sub.add_parser("pause", help="暂停发布（已开始批次可收尾）")
-    sub.add_parser("resume", help="恢复发布，按原顺序推进")
-    sub.add_parser("rollback", help="回退：实际切换过的入口恢复发布前版本")
-    sub.add_parser("status", help="查看各入口实际版本与发布进度")
+    p_pause = sub.add_parser("pause", help="暂停发布（已开始批次可收尾）")
+    p_pause.add_argument("--plan", default=None,
+                         help="计划 ID；省略时取最近的在途计划")
+    p_resume = sub.add_parser("resume", help="恢复发布，按原顺序推进")
+    p_resume.add_argument("--plan", default=None,
+                          help="计划 ID；省略时取最近的在途计划")
+    p_rb = sub.add_parser(
+        "rollback",
+        help="回退：实际切换过的入口恢复发布前版本；入口冲突整单拒绝")
+    p_rb.add_argument("--plan", default=None,
+                      help="计划 ID；省略时取最近创建的计划")
+    sub.add_parser("status", help="查看各入口实际版本与全部计划进度")
+    sub.add_parser("list-plans", help="列出全部计划（含并行在途计划）")
     sub.add_parser("tick", help="手动推进一次状态机（调试用）")
 
     args = parser.parse_args(argv)
@@ -86,17 +95,19 @@ def main(argv: list[str] | None = None) -> int:
             _print({"ok": True, **plan})
 
         elif args.cmd == "pause":
-            co.request_pause(conn)
+            plan = co.request_pause(conn, args.plan)
             co.tick(conn)
-            _print({"ok": True, "state": co.active_plan(conn)["state"]})
+            _print({"ok": True, "plan_id": plan["plan_id"],
+                    "state": plan["state"]})
 
         elif args.cmd == "resume":
-            co.request_resume(conn)
+            plan = co.request_resume(conn, args.plan)
             co.tick(conn)
-            _print({"ok": True, "state": co.active_plan(conn)["state"]})
+            _print({"ok": True, "plan_id": plan["plan_id"],
+                    "state": plan["state"]})
 
         elif args.cmd == "rollback":
-            state = co.request_rollback(conn)
+            state = co.request_rollback(conn, args.plan)
             co.tick(conn)
             _print({"ok": True, "state": state})
 
@@ -104,10 +115,14 @@ def main(argv: list[str] | None = None) -> int:
             plan = co.tick(conn)
             _print({"ok": True, "active_plan": plan})
 
+        elif args.cmd == "list-plans":
+            _print(co.list_plans(conn))
+
         elif args.cmd == "status":
             _print({
                 "entries": store.list_entries(conn),
                 "plan": co.plan_progress(conn),
+                "plans": co.plan_progress_all(conn),
             })
         else:  # pragma: no cover
             parser.error("unknown command")

@@ -23,8 +23,23 @@ CREATE TABLE IF NOT EXISTS entries (
     effective_version TEXT NOT NULL,
     window_n          INTEGER NOT NULL,
     started_at        REAL NOT NULL,
-    last_heartbeat    REAL NOT NULL
+    last_heartbeat    REAL NOT NULL,
+    applied_task_id   INTEGER NOT NULL DEFAULT 0
 );
+
+-- 入口任务台账：每次切换/恢复都是一条有序、幂等的任务。
+-- 入口进程只执行 PENDING 且编号大于 applied_task_id 的任务；
+-- 重启后从台账续跑，编号即全局操作序，天然防旧任务覆盖新版本。
+CREATE TABLE IF NOT EXISTS entry_tasks (
+    task_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id     TEXT NOT NULL,
+    plan_id      TEXT NOT NULL,
+    kind         TEXT NOT NULL,          -- SWITCH / RESTORE
+    want_version TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'PENDING'  -- PENDING / DONE / STALE
+);
+CREATE INDEX IF NOT EXISTS idx_entry_tasks_pending
+    ON entry_tasks (entry_id, status, task_id);
 
 -- 已接纳消息（仅接纳才落库；重复消息不占用窗口、不落库）
 CREATE TABLE IF NOT EXISTS accepted_msgs (
@@ -58,7 +73,7 @@ CREATE TABLE IF NOT EXISTS backfill (
     PRIMARY KEY (entry_id, version)
 );
 
--- 发布计划（同一时间只允许一个非终态计划）
+-- 发布计划（允许多个非终态计划并行，但同一入口同一时刻只能被一个计划占用）
 CREATE TABLE IF NOT EXISTS plans (
     plan_id      TEXT PRIMARY KEY,
     state        TEXT NOT NULL,            -- RUNNING/PAUSED/ROLLING_BACK/DONE/ROLLED_BACK
@@ -97,6 +112,17 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对旧库做最小增量迁移（新库为空操作）。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+    if "applied_task_id" not in cols:
+        conn.execute(
+            "ALTER TABLE entries ADD COLUMN applied_task_id INTEGER NOT NULL"
+            " DEFAULT 0"
+        )
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     # executescript 会先提交当前事务并自行管理事务，不再外包 BEGIN
     conn.executescript(SCHEMA)
+    _migrate(conn)

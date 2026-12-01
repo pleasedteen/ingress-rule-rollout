@@ -1,8 +1,10 @@
 """消息入口进程：HTTP 接入 + 任务执行循环，可独立启停/重启。
 
 - 接入：POST /ingest，判重逻辑全在 store.ingest（索引点查，不扫窗口）；
-- 任务：后台线程持续为目标规则回填历史键，并把 SWITCHING 任务实际落地；
-- 状态：全部在共享 SQLite，进程重启后注册时沿用库中生效版本，自动续跑。
+- 任务：后台线程按 entry_tasks 台账执行，切换前先分块回填目标规则历史键；
+- 围栏：任务编号是全局单调操作序，入口只应用编号大于 applied_task_id 的
+  任务，迟到的旧任务标记 STALE，永不覆盖后续操作已生效的版本；
+- 状态：全部在共享 SQLite，进程重启后从台账断点续跑。
 """
 from __future__ import annotations
 
@@ -99,47 +101,80 @@ class EntryService:
 
     # ------------------------------------------------------------ 任务循环
 
+    def _next_task(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
+        """本入口最早的 PENDING 任务（按编号即操作序）。"""
+        row = conn.execute(
+            "SELECT task_id, plan_id, kind, want_version FROM entry_tasks"
+            " WHERE entry_id=? AND status=? ORDER BY task_id LIMIT 1",
+            (self.entry_id, co.TASK_PENDING),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"task_id": row[0], "plan_id": row[1], "kind": row[2],
+                "want_version": row[3]}
+
+    def _apply_task(self, conn: sqlite3.Connection,
+                    task: dict[str, Any]) -> None:
+        """原子地应用一个任务：编号围栏保证旧任务不能覆盖新版本。"""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT applied_task_id FROM entries WHERE entry_id=?",
+                (self.entry_id,),
+            ).fetchone()
+            applied = row[0] if row else 0
+            if task["task_id"] <= applied:
+                # 迟到的旧任务：后续操作已生效，本任务永不落地
+                conn.execute(
+                    "UPDATE entry_tasks SET status=? WHERE task_id=?",
+                    (co.TASK_STALE, task["task_id"]),
+                )
+            else:
+                # 切换前必须完成目标规则的历史键回填（分块，见 _loop）
+                if task["kind"] == co.SWITCH and not store.backfill_ready(
+                    conn, self.entry_id, task["want_version"]
+                ):
+                    conn.execute("ROLLBACK")
+                    return
+                conn.execute(
+                    "UPDATE entries SET effective_version=?, applied_task_id=?"
+                    " WHERE entry_id=?",
+                    (task["want_version"], task["task_id"], self.entry_id),
+                )
+                conn.execute(
+                    "UPDATE entry_tasks SET status=? WHERE task_id=?",
+                    (co.TASK_DONE, task["task_id"]),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
     def _loop(self) -> None:
-        """持续执行与本入口相关的任务：回填 + 实际切换/恢复。
+        """按任务台账执行本入口的切换/恢复任务，重启后自动续跑。
 
         准备切换期间入口始终按当前实际生效规则接入，本循环不做任何
-        全窗口扫描（回填每次只取一个分块）。
+        全窗口扫描（回填每次只取一个分块）。任务严格按编号应用，
+        编号围栏确保迟到的旧任务不能覆盖后续操作的生效版本。
         """
         conn = self._conn()
         while not self._stop.is_set():
             try:
-                plan = co.active_plan(conn)
-                if plan is not None:
-                    target = plan["target_rule"]
-                    row = conn.execute(
-                        "SELECT state, base_version FROM plan_entries"
-                        " WHERE plan_id=? AND entry_id=?",
-                        (plan["plan_id"], self.entry_id),
-                    ).fetchone()
-                    if row is not None:
-                        pstate, base_version = row
-                        # 1) 目标规则历史键分块回填（切换前必须完成）
-                        store.backfill_once(conn, self.entry_id, target,
-                                            self.backfill_chunk)
+                task = self._next_task(conn)
+                if task is not None:
+                    # 1) 切换任务先分块回填目标规则的历史判重键
+                    if task["kind"] == co.SWITCH:
+                        finished, _ = store.backfill_once(
+                            conn, self.entry_id, task["want_version"],
+                            self.backfill_chunk)
                         if self.backfill_delay:
                             if self._stop.wait(self.backfill_delay):
                                 break
-                        # 2) 切换任务：回填就绪后实际生效新规则（单行更新）
-                        if pstate == co.SWITCHING and store.backfill_ready(
-                            conn, self.entry_id, target
-                        ):
-                            conn.execute(
-                                "UPDATE entries SET effective_version=?"
-                                " WHERE entry_id=?",
-                                (target, self.entry_id),
-                            )
-                        # 3) 恢复任务：实际回到发布前版本（单行更新）
-                        elif pstate == co.RESTORING:
-                            conn.execute(
-                                "UPDATE entries SET effective_version=?"
-                                " WHERE entry_id=?",
-                                (base_version, self.entry_id),
-                            )
+                        if finished:
+                            self._apply_task(conn, task)
+                    else:
+                        # 2) 恢复任务直接按编号围栏应用
+                        self._apply_task(conn, task)
                 store.heartbeat(conn, self.entry_id)
             except sqlite3.Error:
                 pass  # 锁竞争等下一轮重试
