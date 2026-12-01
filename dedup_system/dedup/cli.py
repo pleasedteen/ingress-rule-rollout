@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from typing import Any
@@ -30,9 +31,49 @@ def _load_batches(path: str) -> list[list[str]]:
     return batches
 
 
-def main(argv: list[str] | None = None) -> int:
-    import argparse
+def _resolve_gray(args: argparse.Namespace) -> tuple[int | None, int | None]:
+    """解析灰度门槛配置，返回 (样本数 N, 触线次数 K)；都未配置则 (None, None)。
 
+    支持三种写法（可组合，命令行优先于配置文件）：
+      --gray-samples N --gray-trip K
+      --gray N:K                 （如 --gray 6:2）
+      --gray-config file.json    （键 sample_n/trip_k，亦兼容 n/k 等别名）
+    """
+    n = getattr(args, "gray_samples", None)
+    k = getattr(args, "gray_trip", None)
+
+    shorthand = getattr(args, "gray", None)
+    if shorthand:
+        if ":" not in shorthand:
+            raise ValueError("--gray 简写格式为 N:K，如 --gray 6:2")
+        sn, sk = shorthand.split(":", 1)
+        n = int(sn)
+        k = int(sk)
+
+    cfg_path = getattr(args, "gray_config", None)
+    if cfg_path:
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if not isinstance(cfg, dict):
+            raise ValueError("--gray-config 文件必须是 JSON 对象")
+        n_keys = ("gray_sample_n", "sample_n", "samples", "n", "N")
+        k_keys = ("gray_trip_k", "trip_k", "trip_hits", "threshold", "k", "K")
+        if n is None:
+            n = next((cfg[key] for key in n_keys if key in cfg), None)
+        if k is None:
+            k = next((cfg[key] for key in k_keys if key in cfg), None)
+
+    if n is None and k is None:
+        return None, None
+    if n is None or k is None:
+        raise ValueError("灰度门槛需要同时配置样本数 N 与触线次数 K")
+    n, k = int(n), int(k)
+    if n < 1 or k < 1:
+        raise ValueError("灰度样本数 N 与触线次数 K 都必须是正整数")
+    return n, k
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="本地消息判重运维 CLI")
     parser.add_argument("--db", required=True, help="SQLite 数据库路径")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -51,6 +92,19 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--rule", required=True, help="目标规则版本")
     p_plan.add_argument("--batches", required=True,
                         help="批次 JSON 文件路径，如 [[\"e1\"],[\"e2\"]]")
+    p_plan.add_argument("--gray-samples", "--gray-sample-n", "--gray-sample",
+                        dest="gray_samples", type=int, default=None,
+                        help="可选灰度门槛：每个实际切换入口切换后采集的"
+                             "有效判重样本数 N（接纳/拦截均计入）")
+    p_plan.add_argument("--gray-trip", "--gray-trip-k", "--gray-trip-count",
+                        dest="gray_trip", type=int, default=None,
+                        help="可选灰度门槛：样本中“新版拦截而旧版接纳”累计"
+                             "达到 K 次即触线熔断并回退本批已切换入口")
+    p_plan.add_argument("--gray", default=None,
+                        help="灰度配置简写 N:K，如 --gray 6:2（等价于上面两个参数）")
+    p_plan.add_argument("--gray-config", default=None,
+                        help="灰度配置 JSON 文件，如 "
+                             "{\"sample_n\": 6, \"trip_k\": 2}")
 
     sub.add_parser("pause", help="暂停发布（已开始批次可收尾）")
     sub.add_parser("resume", help="恢复发布，按原顺序推进")
@@ -81,7 +135,10 @@ def main(argv: list[str] | None = None) -> int:
 
         elif args.cmd == "create-plan":
             batches = _load_batches(args.batches)
-            plan = co.create_plan(conn, args.rule, batches)
+            gray_n, gray_k = _resolve_gray(args)
+            plan = co.create_plan(
+                conn, args.rule, batches,
+                gray_sample_n=gray_n, gray_trip_k=gray_k)
             co.tick(conn)
             _print({"ok": True, **plan})
 

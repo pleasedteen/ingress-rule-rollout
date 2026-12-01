@@ -6,6 +6,7 @@ import sqlite3
 import time
 from typing import Any
 
+from . import gray
 from .keys import make_dedup_key, parse_attrs
 
 
@@ -174,6 +175,18 @@ def ingest(conn: sqlite3.Connection, entry_id: str, message: dict,
             " AND seq>=? LIMIT 1",
             (entry_id, version, key, cutoff),
         ).fetchone()
+
+        # 可选灰度门槛记账：与本次判重同一事务、复用判重前的同一窗口
+        # 下界 cutoff 做发布前规则对照。纯观测，不影响下面的实际接纳结果。
+        gray.record_judgment(
+            conn,
+            entry_id=entry_id,
+            effective_version=version,
+            message=message,
+            cutoff=cutoff,
+            new_blocked=dup is not None,
+        )
+
         if dup is not None:
             conn.execute("COMMIT")
             return {"accepted": False, "duplicate": True,
