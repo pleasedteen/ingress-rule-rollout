@@ -14,6 +14,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from . import accounting as acct
 from . import coordinator as co
 from . import db as dbmod
 from . import store
@@ -124,22 +125,18 @@ class EntryService:
                         if self.backfill_delay:
                             if self._stop.wait(self.backfill_delay):
                                 break
-                        # 2) 切换任务：回填就绪后实际生效新规则（单行更新）
+                        # 2) 切换任务：回填就绪后实际生效新规则。
+                        #    实际版本变更在同一事务内结清旧段、另开 SWITCH 段
                         if pstate == co.SWITCHING and store.backfill_ready(
                             conn, self.entry_id, target
                         ):
-                            conn.execute(
-                                "UPDATE entries SET effective_version=?"
-                                " WHERE entry_id=?",
-                                (target, self.entry_id),
-                            )
-                        # 3) 恢复任务：实际回到发布前版本（单行更新）
+                            acct.apply_effective_version(
+                                conn, self.entry_id, target)
+                        # 3) 恢复任务：实际回到发布前版本，另开 ROLLBACK 段
+                        #    （即使与切换前是同一旧版本，也另起一段）
                         elif pstate == co.RESTORING:
-                            conn.execute(
-                                "UPDATE entries SET effective_version=?"
-                                " WHERE entry_id=?",
-                                (base_version, self.entry_id),
-                            )
+                            acct.restore_effective_version(
+                                conn, self.entry_id, base_version)
                 store.heartbeat(conn, self.entry_id)
             except sqlite3.Error:
                 pass  # 锁竞争等下一轮重试

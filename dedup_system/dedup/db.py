@@ -80,6 +80,27 @@ CREATE TABLE IF NOT EXISTS plan_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_plan_entries_lookup
     ON plan_entries (plan_id, state);
+
+-- 入口阶段段（segment）：入口每次“实际生效版本变更”结清上一段、另开新段。
+-- 回退到同一旧版本也另起一行；接纳数/判重数直接累计在段行上，
+-- 因此统计存储只随实际变更次数（阶段规模）增长，与投递量无关。
+CREATE TABLE IF NOT EXISTS entry_phase_segments (
+    segment_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id        TEXT NOT NULL,
+    plan_id         TEXT,                   -- NULL：不归属任何计划的基线段
+    phase_kind      TEXT NOT NULL,          -- BASELINE/SWITCH/ROLLBACK
+    rule_version    TEXT NOT NULL,          -- 该段期间入口实际生效的规则版本
+    started_at      REAL NOT NULL,
+    ended_at        REAL,                   -- NULL=未结清；下一次实际变更时结清
+    accepted_count  INTEGER NOT NULL DEFAULT 0,
+    duplicate_count INTEGER NOT NULL DEFAULT 0
+);
+-- 每个入口任意时刻至多一个未结清段（部分索引，记账时点查）
+CREATE INDEX IF NOT EXISTS idx_segments_open
+    ON entry_phase_segments (entry_id, segment_id) WHERE ended_at IS NULL;
+-- 按计划编号查旧账：只读该计划的段，开销只随该计划阶段规模变化
+CREATE INDEX IF NOT EXISTS idx_segments_plan
+    ON entry_phase_segments (plan_id, entry_id, segment_id);
 """
 
 

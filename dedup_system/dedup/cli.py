@@ -10,6 +10,7 @@ import json
 import sys
 from typing import Any
 
+from . import accounting as acct
 from . import coordinator as co
 from . import db as dbmod
 from . import store
@@ -28,6 +29,50 @@ def _load_batches(path: str) -> list[list[str]]:
     ):
         raise ValueError("批次文件必须是非空列表的列表，如 [[\"e1\"],[\"e2\",\"e3\"]]")
     return batches
+
+
+def _fmt_ts(ts: float | None) -> str:
+    import datetime
+    if ts is None:
+        return "-"
+    return datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S.%f")[:-3]
+
+
+def _print_ledger(ledger: dict) -> None:
+    """按计划编号打印各入口实际切换/回退段的接纳数与判重数（人类可读）。"""
+    print(f"计划 {ledger['plan_id']}  状态={ledger['state']}  "
+          f"目标规则={ledger['target_rule']}")
+    print(f"批次={json.dumps(ledger['batches'], ensure_ascii=False)}")
+    if not ledger["entries"]:
+        print("  （该计划没有任何实际阶段段：无入口发生实际版本变更）")
+        return
+    header = f"  {'入口':<6}{'阶段':<9}{'规则':<6}{'接纳数':>8}{'判重数':>8}" \
+             f"  {'段区间':<16}{'状态'}"
+    print(header)
+    for entry_id in sorted(ledger["entries"]):
+        for seg in (ledger["entries"][entry_id]["switch"]
+                    + ledger["entries"][entry_id]["rollback"]):
+            span = f"{_fmt_ts(seg['started_at'])}~{_fmt_ts(seg['ended_at'])}"
+            print(f"  {entry_id:<6}{seg['phase_kind']:<9}"
+                  f"{seg['rule_version']:<6}{seg['accepted']:>8}"
+                  f"{seg['duplicate']:>8}  {span:<16}"
+                  f"{'已结清' if seg['settled'] else '未结清'}")
+    t = ledger["totals"]
+    print(f"  合计 SWITCH  : 接纳 {t['switch']['accepted']}，"
+          f"判重 {t['switch']['duplicate']}（{t['switch']['segments']} 段）")
+    print(f"  合计 ROLLBACK: 接纳 {t['rollback']['accepted']}，"
+          f"判重 {t['rollback']['duplicate']}（{t['rollback']['segments']} 段）")
+
+
+def _print_entry_ledger(entry_id: str, rows: list[dict]) -> None:
+    print(f"入口 {entry_id} 的全量阶段段（共 {len(rows)} 段）")
+    print(f"  {'段ID':<8}{'归属计划':<16}{'阶段':<9}{'规则':<6}"
+          f"{'接纳数':>8}{'判重数':>8}  状态")
+    for r in rows:
+        print(f"  {r['segment_id']:<8}{(r['plan_id'] or '-'):<16}"
+              f"{r['phase_kind']:<9}{r['rule_version']:<6}"
+              f"{r['accepted']:>8}{r['duplicate']:>8}  "
+              f"{'已结清' if r['settled'] else '未结清'}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,6 +102,19 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("rollback", help="回退：实际切换过的入口恢复发布前版本")
     sub.add_parser("status", help="查看各入口实际版本与发布进度")
     sub.add_parser("tick", help="手动推进一次状态机（调试用）")
+
+    sub.add_parser("list-plans", help="列出全部计划编号（含已结束计划，可查旧账）")
+
+    p_ledger = sub.add_parser(
+        "ledger", help="按计划编号查各入口实际切换/回退段的接纳数与判重数")
+    p_ledger.add_argument("--plan", required=True, help="计划编号")
+    p_ledger.add_argument("--json", dest="as_json", action="store_true",
+                          help="输出 JSON（默认人类可读表格）")
+
+    p_eledger = sub.add_parser("entry-ledger",
+                               help="查单个入口的全量阶段段（含基线段）")
+    p_eledger.add_argument("--entry", required=True)
+    p_eledger.add_argument("--json", dest="as_json", action="store_true")
 
     args = parser.parse_args(argv)
     conn = dbmod.connect(args.db)
@@ -109,6 +167,23 @@ def main(argv: list[str] | None = None) -> int:
                 "entries": store.list_entries(conn),
                 "plan": co.plan_progress(conn),
             })
+
+        elif args.cmd == "list-plans":
+            _print(acct.list_plans(conn))
+
+        elif args.cmd == "ledger":
+            ledger = acct.plan_ledger(conn, args.plan)
+            if args.as_json:
+                _print(ledger)
+            else:
+                _print_ledger(ledger)
+
+        elif args.cmd == "entry-ledger":
+            rows = acct.entry_ledger(conn, args.entry)
+            if args.as_json:
+                _print(rows)
+            else:
+                _print_entry_ledger(args.entry, rows)
         else:  # pragma: no cover
             parser.error("unknown command")
     except (ValueError, RuntimeError) as exc:

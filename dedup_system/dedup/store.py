@@ -6,6 +6,7 @@ import sqlite3
 import time
 from typing import Any
 
+from . import accounting as acct
 from .keys import make_dedup_key, parse_attrs
 
 
@@ -28,6 +29,8 @@ def register_entry(conn: sqlite3.Connection, entry_id: str,
                 (entry_id, version, window_n, now, now),
             )
             effective = version
+            # 首次注册：在同一事务开立基线段；重启（row 已存在）不动历史段
+            acct.open_initial_segment(conn, entry_id, version, now)
         else:
             effective, window_n = row
             conn.execute(
@@ -158,6 +161,9 @@ def ingest(conn: sqlite3.Connection, entry_id: str, message: dict,
         version, win_n = entry
         if win_n != window_n:
             window_n = win_n
+        # 阶段边界与计数取自同一份已提交视图：段 ID 在本事务内解析，
+        # 与 effective_version 的读取原子一致
+        segment_id = acct.active_segment_id(conn, entry_id)
         attrs_json = conn.execute(
             "SELECT attrs_json FROM rules WHERE version=?", (version,)
         ).fetchone()[0]
@@ -175,9 +181,12 @@ def ingest(conn: sqlite3.Connection, entry_id: str, message: dict,
             (entry_id, version, key, cutoff),
         ).fetchone()
         if dup is not None:
+            # 重投/重复：只记判重数，不落库、不占窗口
+            acct.bump_duplicate(conn, segment_id)
             conn.execute("COMMIT")
             return {"accepted": False, "duplicate": True,
-                    "version": version, "dedup_key": key}
+                    "version": version, "dedup_key": key,
+                    "segment_id": segment_id}
 
         seq = max_seq + 1
         conn.execute(
@@ -203,12 +212,15 @@ def ingest(conn: sqlite3.Connection, entry_id: str, message: dict,
             "DELETE FROM msg_keys WHERE entry_id=? AND seq<?",
             (entry_id, evict_before),
         )
+        # 接纳计数：与消息落库、窗口淘汰同一事务提交
+        acct.bump_accepted(conn, segment_id)
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
         raise
     return {"accepted": True, "duplicate": False,
-            "version": version, "dedup_key": key}
+            "version": version, "dedup_key": key,
+            "segment_id": segment_id}
 
 
 def window_size(conn: sqlite3.Connection, entry_id: str) -> int:
