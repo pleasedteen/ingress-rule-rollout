@@ -1,0 +1,17 @@
+{
+  "description": "本地消息夹具：模拟上游重试与多来源同标识投递。入口把每条消息 POST 到 /ingest，消息体为 {\"id\": ..., \"attrs\": {...}}。",
+  "messages": [
+    {"id": "m-001", "attrs": {"source": "kafka-a", "biz_id": "order-100", "tenant": "t1"}},
+    {"id": "m-001", "attrs": {"source": "kafka-a", "biz_id": "order-100", "tenant": "t1"}, "note": "上游重试：与上一条完全相同，应判重"},
+    {"id": "m-002", "attrs": {"source": "kafka-b", "biz_id": "order-100", "tenant": "t1"}, "note": "不同来源相同 biz_id：v1 按 source+biz_id 判重时应接纳，v2 仅按 biz_id 判重时应判重"},
+    {"id": "m-003", "attrs": {"source": "kafka-a", "biz_id": "order-200", "tenant": "t1"}},
+    {"id": "m-004", "attrs": {"source": "kafka-a", "biz_id": "order-300", "tenant": "t1"}},
+    {"id": "m-005", "attrs": {"source": "kafka-a", "biz_id": "order-400", "tenant": "t1"}},
+    {"id": "m-006", "attrs": {"source": "kafka-a", "biz_id": "order-500", "tenant": "t1"}}
+  ],
+  "rules": {
+    "v1": ["source", "biz_id"],
+    "v2": ["biz_id"]
+  },
+  "window_n": 5
+}
